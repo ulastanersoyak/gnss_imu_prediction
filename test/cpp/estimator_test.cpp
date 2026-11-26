@@ -256,3 +256,57 @@ TEST (estimator, vertical_imu)
                0.03)
       << "prediction uses the vertical acceleration";
 }
+
+TEST (estimator, imu_timing)
+{
+  using namespace kalman_test;
+
+  // A repeated or older IMU stamp is ignored instead of moving the state.
+  position_estimator estimator{};
+  (void)estimator.add_gps_fix (make_fix (start_easting, start_northing, 0));
+  imu_sample sample{};
+  sample.specific_force = { 1.0, 0.0, standard_gravity_mps2 };
+  sample.time_s = 0.5;
+  ASSERT_TRUE (estimator.add_imu_sample (sample)) << "first sample used";
+  ASSERT_TRUE (!estimator.add_imu_sample (sample)) << "repeated stamp ignored";
+  sample.time_s = 0.4;
+  ASSERT_TRUE (!estimator.add_imu_sample (sample)) << "older stamp ignored";
+  ASSERT_NEAR (estimator.estimate ()->age_s, 0.5, 1e-9)
+      << "ignored samples do not advance the state";
+
+  // A 3 s gap in the IMU is bridged in full, so the state does not lag.
+  sample.time_s = 3.5;
+  ASSERT_TRUE (estimator.add_imu_sample (sample)) << "sample after a gap";
+  ASSERT_NEAR (estimator.estimate ()->age_s, 3.5, 1e-9)
+      << "state advanced over the gap";
+
+  // A fix after the IMU stopped carries the state up to the fix's time.
+  position_estimator stopped{};
+  (void)stopped.add_gps_fix (make_fix (start_easting, start_northing, 0, 5.0, 90.0));
+  sample.specific_force = { 0.0, 0.0, standard_gravity_mps2 };
+  sample.time_s = 0.01;
+  (void)stopped.add_imu_sample (sample);
+  ASSERT_TRUE (stopped.add_gps_fix (make_fix (start_easting + 10, start_northing, 2,
+                                              5.0, 90.0))
+               == position_estimator::fix_result::accepted)
+      << "fix two seconds on, the state moved with it";
+  ASSERT_NEAR (stopped.estimate ()->position.easting (), start_easting + 10, 1.0)
+      << "state at the fix's time";
+}
+
+TEST (estimator, rejected_fix_age)
+{
+  using namespace kalman_test;
+
+  // A rejected fix does not count as a fresh one.
+  position_estimator estimator{};
+  for (int t = 0; t <= 10; ++t)
+    {
+      (void)estimator.add_gps_fix (make_fix (start_easting, start_northing, t));
+    }
+  ASSERT_TRUE (estimator.add_gps_fix (make_fix (start_easting + 500, start_northing, 11))
+               == position_estimator::fix_result::rejected)
+      << "outlier rejected";
+  ASSERT_NEAR (estimator.estimate ()->age_s, 1.0, 1e-9)
+      << "age counts from the last accepted fix";
+}

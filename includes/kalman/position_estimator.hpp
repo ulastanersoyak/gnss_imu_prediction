@@ -40,7 +40,8 @@ struct estimator_config
   // filtered with this time constant to suppress sensor noise.
   double prediction_accel_tau_s{ 0.2 };
 
-  double imu_nominal_dt_s{ 0.01 }; // 100 Hz
+  // A longer gap between IMU samples is bridged without acceleration (the
+  // larger maneuver noise), and the IMU counts as absent for GPS steps.
   double imu_max_dt_s{ 0.5 };
   // Subtracted from the accelerometer. An error here is a constant vertical
   // acceleration bias.
@@ -51,7 +52,7 @@ struct position_estimate
 {
   utm position{};
   double altitude_m{ 0 }; // same reference as gps_fix::altitude_m
-  double age_s{ 0 };      // seconds of prediction since that fix
+  double age_s{ 0 };      // seconds of prediction since the last accepted fix
   double velocity_east_mps{ 0 };
   double velocity_north_mps{ 0 };
   double velocity_up_mps{ 0 };
@@ -81,7 +82,8 @@ public:
   explicit position_estimator (estimator_config config = {});
 
   fix_result add_gps_fix (const gps_fix &fix);
-  // Returns false if the sample was ignored (filter not initialized yet).
+  // Returns false if the sample was ignored: the filter is not initialized
+  // yet, or the sample is not newer than the state.
   bool add_imu_sample (const imu_sample &sample);
 
   [[nodiscard]] bool
@@ -101,6 +103,8 @@ private:
   void initialize (const gps_fix &fix);
   void propagate (kalman_filter<6> &filter, double dt,
                   const Eigen::Vector3d *accel_grid) const;
+  // The recent IMU acceleration, if the IMU is delivering.
+  [[nodiscard]] const Eigen::Vector3d *current_accel () const;
   [[nodiscard]] position_estimate to_estimate (const kalman_filter<6> &filter,
                                                double age_s) const;
 
@@ -110,9 +114,9 @@ private:
   std::uint32_t zone_number_{ 0 };
   char zone_char_{ '_' };
   double convergence_{ 0 };
-  double last_fix_time_{ 0 };
-  double seconds_since_fix_{ 0 };
-  std::size_t imu_samples_since_fix_{ 0 };
+  double time_{ 0 };            // the time the state is valid for
+  double last_fix_time_{ 0 };   // any fix, to drop duplicates
+  double accepted_fix_time_{ 0 };
   std::size_t rejected_fixes_{ 0 };
   std::optional<double> last_imu_time_{};
   std::optional<Eigen::Vector3d> recent_accel_grid_{};

@@ -103,10 +103,11 @@ position_estimator::initialize (const gps_fix &fix)
   filter_ = kalman_filter<6>{ x0, P0 };
   zone_number_ = fix.position.zone_number ();
   zone_char_ = fix.position.zone_char ();
+  time_ = fix.time_s;
   last_fix_time_ = fix.time_s;
-  seconds_since_fix_ = 0;
-  imu_samples_since_fix_ = 0;
+  accepted_fix_time_ = fix.time_s;
   rejected_fixes_ = 0;
+  last_imu_time_.reset ();
   recent_accel_grid_.reset ();
   initialized_ = true;
 }
@@ -137,21 +138,19 @@ position_estimator::propagate (kalman_filter<6> &filter, double dt,
   filter.predict (F, Q, u);
 }
 
+const vector3 *
+position_estimator::current_accel () const
+{
+  const bool delivering
+      = last_imu_time_ && time_ - *last_imu_time_ <= config_.imu_max_dt_s;
+  return delivering && recent_accel_grid_ ? &*recent_accel_grid_ : nullptr;
+}
+
 bool
 position_estimator::add_imu_sample (const imu_sample &sample)
 {
-  double dt = config_.imu_nominal_dt_s;
-  if (last_imu_time_)
-    {
-      dt = sample.time_s - *last_imu_time_;
-    }
-  last_imu_time_ = sample.time_s;
-  if (dt <= 0 || dt > config_.imu_max_dt_s)
-    {
-      dt = config_.imu_nominal_dt_s;
-    }
-
-  if (!initialized_)
+  const double dt = sample.time_s - time_;
+  if (!initialized_ || dt <= 0)
     {
       return false;
     }
@@ -159,17 +158,18 @@ position_estimator::add_imu_sample (const imu_sample &sample)
   const vector3 accel = sample.acceleration_enu (config_.gravity_mps2);
   vector3 grid;
   grid << true_to_grid (accel.x (), accel.y (), convergence_), accel.z ();
-  propagate (filter_, dt, &grid);
+  // After a gap the acceleration in between is unknown.
+  const bool gap = dt > config_.imu_max_dt_s;
+  propagate (filter_, dt, gap ? nullptr : &grid);
+  time_ = sample.time_s;
+  last_imu_time_ = sample.time_s;
 
   const double alpha = dt / (config_.prediction_accel_tau_s + dt);
-  if (!recent_accel_grid_)
+  if (!recent_accel_grid_ || gap)
     {
       recent_accel_grid_ = grid;
     }
   *recent_accel_grid_ += alpha * (grid - *recent_accel_grid_);
-
-  seconds_since_fix_ += dt;
-  ++imu_samples_since_fix_;
   return true;
 }
 
@@ -185,20 +185,18 @@ position_estimator::add_gps_fix (const gps_fix &fix)
       return fix_result::initialized;
     }
 
-  const double dt = fix.time_s - last_fix_time_;
-  if (dt <= 0)
+  if (fix.time_s <= last_fix_time_)
     {
       return fix_result::rejected; // duplicate or out of order
     }
-  if (imu_samples_since_fix_ == 0)
-    {
-      // No IMU: the GPS fixes themselves drive the prediction.
-      propagate (filter_, dt, nullptr);
-    }
-
   last_fix_time_ = fix.time_s;
-  seconds_since_fix_ = 0;
-  imu_samples_since_fix_ = 0;
+  // Up to the fix's time, with the IMU's acceleration while it delivers. A
+  // fix a little older than the latest IMU sample is applied as it is.
+  if (fix.time_s > time_)
+    {
+      propagate (filter_, fix.time_s - time_, current_accel ());
+      time_ = fix.time_s;
+    }
   convergence_ = fix.position.convergence ();
 
   const double sigma_pos = horizontal_sigma (fix, config_);
@@ -243,6 +241,7 @@ position_estimator::add_gps_fix (const gps_fix &fix)
       return fix_result::rejected;
     }
   rejected_fixes_ = 0;
+  accepted_fix_time_ = fix.time_s;
 
   if (fix.speed_mps < config_.stationary_speed_mps)
     {
@@ -287,7 +286,7 @@ position_estimator::estimate () const
     {
       return std::nullopt;
     }
-  return to_estimate (filter_, seconds_since_fix_);
+  return to_estimate (filter_, time_ - accepted_fix_time_);
 }
 
 std::optional<position_estimate>
@@ -298,7 +297,6 @@ position_estimator::predict_ahead (double horizon_s) const
       return std::nullopt;
     }
   auto future = filter_;
-  propagate (future, horizon_s,
-             recent_accel_grid_ ? &*recent_accel_grid_ : nullptr);
-  return to_estimate (future, seconds_since_fix_ + horizon_s);
+  propagate (future, horizon_s, current_accel ());
+  return to_estimate (future, time_ - accepted_fix_time_ + horizon_s);
 }
