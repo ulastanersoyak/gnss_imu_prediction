@@ -66,6 +66,10 @@ distrobox enter "$box" -- bash -c "
   cmake --build '$root/build-ros' -j --target positioning_sim"
 
 to_ros_params ${args[@]+"${args[@]}"}
+# ros2 launch rejects an empty NAME:= value, so params:= only with options.
+if [[ ${#ros_params[@]} -gt 0 ]]; then
+  launch_args+=("params:=${ros_params[*]}")
+fi
 bag=$root/build-ros/runs/positioning-$scenario-$(date +%Y%m%d-%H%M%S)
 mkdir -p "$(dirname "$bag")"
 
@@ -74,7 +78,7 @@ mkdir -p "$(dirname "$bag")"
 status=0
 "$core/airsim/run.sh" --map "$map" --settings "$settings" ${engine_args[@]+"${engine_args[@]}"} \
   --launch "$root/sim/launch/positioning.launch.py" "settings:=$settings" "record:=$bag" \
-  "params:=${ros_params[*]+${ros_params[*]}}" ${launch_args[@]+"${launch_args[@]}"} || status=$?
+  ${launch_args[@]+"${launch_args[@]}"} || status=$?
 
 if [[ -d $bag ]]; then
   # evo reads the TF from the recording with ROS's tf2_py.
